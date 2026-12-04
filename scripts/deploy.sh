@@ -21,6 +21,10 @@ server=cfg.get('mcp',{}).get('servers',{}).get('tencent-meeting')
 if not isinstance(server,dict): raise SystemExit('OpenClaw MCP server tencent-meeting is missing')
 server['command']=json.loads((root/'config/runtime.local.json').read_text())['python']
 server['args']=[str(root/'src/owner_only_bridge.py')]
+# 会后任务由独立 poller 执行；禁止默认心跳向 owner 私聊输出空闲状态。
+agent=cfg.get('agents',{}).get('entries',{}).get('main')
+if not isinstance(agent,dict): raise SystemExit('OpenClaw agent main is missing')
+agent.setdefault('heartbeat',{}).update({'every':'0m','target':'none'})
 tmp=cfg_path.with_name(cfg_path.name+'.tmp')
 fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600)
 with os.fdopen(fd,'w') as f:
