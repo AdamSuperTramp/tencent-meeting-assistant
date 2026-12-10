@@ -434,7 +434,16 @@ def native_name(mid,kind,sources):
    suffix='-逐字稿文本' if kind=='transcript' else '-纪要文本'
    name=safe_filename(dt.strftime('%Y%m%d%H%M%S')+'-'+title+suffix+'.md')
    provenance={'field':'search_records.meeting_start_time','value':stamp,'timezone':'Asia/Shanghai','title_field':'subject','mode':'owner-confirmed-naming-t145','native_minutes_suffix_verified':True if kind=='minutes' else None,'suffix':suffix}
+  provenance['record_file_id']=str(row.get('record_file_id'))
   names.add(name);evidence.append(provenance)
+ # 一场会议可能中断后再次录制，各段的 meeting_start_time 不同。
+ # 仅对完整匹配、同标题且全部由 API 时间推导的名称合并，保留每段证据。
+ if (len(names)>1 and {p['record_file_id'] for p in evidence}==fids
+     and all(p['field']=='search_records.meeting_start_time' for p in evidence)
+     and len({row.get('subject') for row in rows})==1):
+  for provenance in evidence:
+   provenance['combined_recordings']=True
+  return min(names),evidence  # 名称前缀已统一为北京时间 YYYYMMDDhhmmss。
  if len(names)!=1:raise ValueError('Missing or ambiguous native filename metadata')
  return names.pop(),evidence
 
