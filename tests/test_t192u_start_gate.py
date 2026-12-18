@@ -108,6 +108,37 @@ class StartGateTests(unittest.TestCase):
         self.assertEqual(self.calls[0][0], 'get_meeting')
         self.assertTrue(any(r.get('action') == 'a_not_ended' for r in out['results']))
 
+    def test_unknown_detail_with_exact_ended_history_advances(self):
+        now = datetime.datetime(2026, 12, 18, 22, 13, tzinfo=TZ)
+        mid = '555'
+        start = '2026-12-18T21:00:00+08:00'
+        prov = {mid: {'mark': 'company', 'reason': 'created_via_feishu_assistant', 'start_time': start}}
+        def mcp(name, args):
+            self.calls.append((name, dict(args)))
+            if name == 'get_meeting':
+                return {'meeting_info_list': [{'meeting_id': mid, 'status': '无状态'}]}
+            self.assertEqual(name, 'get_user_ended_meetings')
+            return {'meeting_info_list': [{'meeting_id': mid, 'start_time': start}], 'has_more': False}
+        st = {'version': 1, 'candidates': {}}
+        with mock.patch.object(pol, 'process_candidate', return_value={'action': 'fixture'}):
+            out = self._run(now=now, prov=prov, state=st, mcp=mcp)
+        self.assertTrue(st['candidates'][mid].get('a_ended_confirmed'))
+        self.assertEqual([name for name, _ in self.calls], ['get_meeting', 'get_user_ended_meetings'])
+        self.assertEqual(out['gate']['mcp_calls_a'], 2)
+
+    def test_other_meeting_in_ended_history_does_not_advance(self):
+        now = datetime.datetime(2026, 12, 18, 22, 13, tzinfo=TZ)
+        mid = '556'
+        start = '2026-12-18T21:00:00+08:00'
+        prov = {mid: {'mark': 'company', 'reason': 'created_via_feishu_assistant', 'start_time': start}}
+        def mcp(name, args):
+            if name == 'get_meeting':
+                return {'meeting_info_list': [{'meeting_id': mid, 'status': '无状态'}]}
+            return {'meeting_info_list': [{'meeting_id': 'other', 'start_time': start}]}
+        st = {'version': 1, 'candidates': {}}
+        self._run(now=now, prov=prov, state=st, mcp=mcp)
+        self.assertFalse(st['candidates'][mid].get('a_ended_confirmed'))
+
     def test_scheduled_end_time_alone_not_ended(self):
         meta = {'meeting_id': '1', 'end_time': '2026-11-09T16:00:00+08:00', 'start_time': '2026-11-09T15:00:00+08:00'}
         ok, why = pol.explicit_meeting_ended(meta)

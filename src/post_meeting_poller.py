@@ -148,6 +148,40 @@ def explicit_meeting_ended(meta):
     return False, 'no_explicit_ended_status'
 
 
+def ended_history_match(mid, meta, start, now, call):
+    """Only positive, exact evidence from Tencent's ended-only history."""
+    if not start or start > now or str(meta.get('meeting_id') or '') != str(mid):
+        return None
+    occurrence = str(meta.get('sub_meeting_id') or '')
+    params = {'start_time': iso(start - datetime.timedelta(minutes=15)),
+              'end_time': iso(now), 'page_size': 20}
+    token = None
+    for _ in range(2):
+        if token:
+            params['page_token'] = token
+        result = call('get_user_ended_meetings', dict(params))
+        if not isinstance(result, dict) or result.get('error_info'):
+            return None
+        rows = result.get('meeting_info_list')
+        if not isinstance(rows, list):
+            return None
+        for row in rows:
+            if not isinstance(row, dict) or str(row.get('meeting_id') or '') != str(mid):
+                continue
+            historical_occurrence = str(row.get('sub_meeting_id') or '')
+            if occurrence:
+                if historical_occurrence != occurrence:
+                    continue
+            elif historical_occurrence not in ('', '0', str(mid)):
+                continue
+            return row
+        nxt = result.get('next_page_token')
+        if result.get('has_more') is not True or not isinstance(nxt, str) or not nxt or nxt == token:
+            break
+        token = nxt
+    return None
+
+
 def a_arm_at(start_dt, cfg):
     return start_dt + datetime.timedelta(minutes=start_delay_minutes(cfg))
 
@@ -548,7 +582,12 @@ def run_once(force_meeting_id=None, force_send=False):
         if blockers_no_start:
             log('a_gate_block_no_start', meeting_ids=blockers_no_start[:50], n=len(blockers_no_start))
 
-        # Judgment A: get_meeting by id only
+        def call_ended_history(name, args):
+            nonlocal mcp_calls
+            mcp_calls += 1
+            return e.mcp_call(name, args)
+
+        # Judgment A: exact detail, then a bounded ended-history check if ambiguous.
         for mid in a_due:
             try:
                 info = e.mcp_call('get_meeting', {'meeting_id': mid, 'is_compact': True})
@@ -573,6 +612,16 @@ def run_once(force_meeting_id=None, force_send=False):
                 continue
             ended_ok, why = explicit_meeting_ended(meta)
             c = candidate_record(state, mid)
+            if not ended_ok and why == 'no_explicit_ended_status':
+                start = local_start_time(mid, prov.get(mid), registry.get(mid), c)
+                try:
+                    history = ended_history_match(mid, meta, start, now_sh(), call_ended_history)
+                except Exception as exc:
+                    log('a_ended_history_error', meeting_id=mid, error_type=type(exc).__name__)
+                    history = None
+                if history is not None:
+                    ended_ok, why = True, 'exact_match_in_tencent_ended_history'
+                    meta = {**history, **meta}
             c['subject'] = meta.get('subject') or c.get('subject')
             if meta.get('start_time') and not c.get('scheduled_start'):
                 c['scheduled_start'] = meta.get('start_time')
