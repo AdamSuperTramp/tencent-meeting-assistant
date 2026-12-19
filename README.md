@@ -43,3 +43,17 @@ flowchart LR
 本机部署由 `scripts/deploy.sh` 管理：OpenClaw MCP 指向 `src/owner_only_bridge.py`，会后轮询器由 `ai.openclaw.post-meeting-poller` 每分钟唤醒。当前飞书通道使用一个私聊白名单和两个群白名单，群聊需 @ 助手。会后自动发送开关由 `~/.openclaw/automations/post-meeting-export.json` 控制。
 
 旧的验收记录保存在原数据目录，部分记录描述的是早期关闭状态；实时行为以本机 OpenClaw 配置和自动化配置为准。查看 [架构与运行说明](docs/architecture-and-operations.md)。
+
+## 只读会后诊断
+
+在 Mini 的项目目录运行：
+
+```sh
+./scripts/doctor.sh 991888 --scheduled-start '2026-12-18T21:00:00+08:00'
+```
+
+请替换成需要核对的腾讯 `meeting_id` 与预约开始时间。参数 `--scheduled-start` 可选；用于核对轮询器记录的预约时间、拒绝读取不匹配或无法核对的实例。它不等于对腾讯子会议 ID 的再次核验；有复用 ID 或改期争议时必须另行从腾讯确认同一次实例。仓库原有账本的键是会议 ID、资料类型及目标群，不是预约时间。未传时间时输出 `occurrence: not_requested`，不可当成已确认同次。
+
+命令只读本地轮询状态、会后自动化配置与当前目标群的两份发送回执，并输出版本化 JSON，不读取凭据文件、导出正文或源日志，不联网、不补发、不创建账本。飞书 `verified` 仅指本地已有匹配的回读回执；`uncertain` 或 `unknown` 不代表漏发，须到原目的地对账。大脑 `accepted` 仅指接收，不代表索引。诊断会省略错误原文、消息 ID、群 ID、正文及链接。
+
+`first_blocked_stage` 是优先调查入口，不是确认故障，也不是补发授权。大脑可独立于飞书处理；`existing_due` 与 `next_due` 只反映本地现有时间点（可能已过），无记录就不猜测新排程。机器不可达时仍无法使用本命令；输出也不是实时外部验收。

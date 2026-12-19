@@ -139,6 +139,22 @@ class StartGateTests(unittest.TestCase):
         self._run(now=now, prov=prov, state=st, mcp=mcp)
         self.assertFalse(st['candidates'][mid].get('a_ended_confirmed'))
 
+    def test_same_meeting_name_and_id_but_wrong_recurrence_does_not_advance(self):
+        now = datetime.datetime(2026, 12, 18, 22, 13, tzinfo=TZ)
+        mid = '557'
+        start = '2026-12-18T21:00:00+08:00'
+        prov = {mid: {'mark': 'company', 'reason': 'created_via_feishu_assistant', 'start_time': start}}
+        def mcp(name, args):
+            if name == 'get_meeting':
+                return {'meeting_info_list': [{'meeting_id': mid, 'sub_meeting_id': '771',
+                                               'status': '无状态', 'subject': '合成周会'}]}
+            self.assertEqual(name, 'get_user_ended_meetings')
+            return {'meeting_info_list': [{'meeting_id': mid, 'sub_meeting_id': '770',
+                                           'subject': '合成周会', 'start_time': start}]}
+        st = {'version': 1, 'candidates': {}}
+        self._run(now=now, prov=prov, state=st, mcp=mcp)
+        self.assertFalse(st['candidates'][mid].get('a_ended_confirmed'))
+
     def test_scheduled_end_time_alone_not_ended(self):
         meta = {'meeting_id': '1', 'end_time': '2026-11-09T16:00:00+08:00', 'start_time': '2026-11-09T15:00:00+08:00'}
         ok, why = pol.explicit_meeting_ended(meta)

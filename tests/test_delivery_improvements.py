@@ -149,15 +149,28 @@ class DeliveryTests(unittest.TestCase):
         result = meeting_delivery.status(self.api, {'meeting_id': '991001'})
         self.assertEqual(result['components']['transcript']['status'], 'unknown_legacy')
 
+    def test_unready_recording_never_sends(self):
+        component = {}
+        with mock.patch.object(service, 'load_auto_send_ledger', return_value=(None, '', None)), \
+             mock.patch.object(service, 'is_feishu_assistant_created', return_value=True), \
+             mock.patch.object(service, 'resolve_poller_target', return_value={'chat_id': 'oc_fixture'}), \
+             mock.patch.object(service, 'recording_share_ready', return_value={'ok': False}), \
+             mock.patch.object(service, 'poller_send_text') as send:
+            service.poller_deliver_component('991001', 'recording_link', 'oc_fixture', component)
+        self.assertEqual(component['status'], 'not_ready')
+        send.assert_not_called()
+
     def test_reserved_send_never_prepares_again(self):
         component = {}
         with mock.patch.object(service, 'load_auto_send_ledger', return_value=({'result': {}}, '', None)), \
              mock.patch.object(service, 'is_feishu_assistant_created', return_value=True), \
              mock.patch.object(service, 'resolve_poller_target', return_value={'chat_id': 'oc_fixture'}), \
-             mock.patch.object(service, 'prepare') as prepare:
+             mock.patch.object(service, 'prepare') as prepare, \
+             mock.patch.object(service, 'poller_send_prepared') as send:
             service.poller_deliver_component('991001', 'transcript', 'oc_fixture', component)
         self.assertEqual(component['status'], 'uncertain')
         prepare.assert_not_called()
+        send.assert_not_called()
 
 
 class EntryTests(unittest.TestCase):
