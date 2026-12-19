@@ -333,7 +333,172 @@ def load_registry_meetings():
         return {}
 
 
-def process_candidate(mid, ended_meta, prov, cfg, state, force=False):
+# Only known transient source conditions qualify. Permission, API ambiguity,
+# prior delivery, invalid metadata and operator overrides are never auto-reopened.
+LATE_MATERIAL_REASONS = {
+    "transcript": {"ValueError:transcript_not_generated"},
+    "recording_link": {"no_cloud_recording", "recording_not_ready", "records_not_ready",
+                       "share_target_not_ready"},
+}
+LATE_MATERIAL_SLOTS = (45 * 60, 60 * 60, 90 * 60, 120 * 60)
+LATE_MATERIAL_CUTOFF = 135 * 60
+
+
+def late_runtime_allowed(cfg):
+    return (cfg.get("late_material_retry_enabled", True) is True and cfg.get("enabled") is True
+            and cfg.get("send_enabled") is True and cfg.get("mode") == "live"
+            and not os.environ.get("POST_MEETING_POLLER_FORCE_DRY") == "1"
+            and not CONFIG_PATH.with_name("post-meeting-poller.PAUSED").exists()
+            and cfg.get("target_chat_id") == DEFAULT_TARGET)
+
+
+def late_occurrence_allowed(mid, cand, prov, reg, cfg):
+    start = parse_dt(cand.get("scheduled_start"))
+    return (cand.get("a_ended_confirmed") is True and start is not None
+            and reg.get("mark") == "company"
+            and prov.get("mark") in (None, "company")
+            and cfg.get("target_chat_id") == prov.get("created_from_chat_id")
+            and eligible_for_auto_send(mid, prov, cfg)[0]
+            and not local_cancelled(prov, reg, cand)
+            and local_start_time(mid, prov, {}, {}) == start
+            and local_start_time(mid, {}, reg, {}) in (None, start))
+
+
+def late_source_pending(kind, component):
+    return (component.get("status") == "not_ready" and not component.get("ready_at")
+            and not component.get("ready_payload")
+            and isinstance(component.get("last_error"), str)
+            and component["last_error"] in LATE_MATERIAL_REASONS[kind])
+
+
+def register_late_material(mid, cand, prov, reg, cfg):
+    """Only register on a fresh B timeout, never migrate sealed history."""
+    anchor = parse_dt(cand.get("b_anchor_at"))
+    if (not anchor or not late_runtime_allowed(cfg)
+            or not late_occurrence_allowed(mid, cand, prov, reg, cfg)):
+        return
+    elapsed = (now_sh() - anchor).total_seconds()
+    # Registration is for a new B window expiry only, not restart backfill.
+    if not 1800 <= elapsed < LATE_MATERIAL_SLOTS[0]:
+        return
+    parts = cand.get("b_components") or {}
+    selected = [kind for kind in LATE_MATERIAL_REASONS if late_source_pending(kind, parts.get(kind) or {})]
+    if selected:
+        cand["late_material_retry"] = {
+            "pending": selected, "next_at": iso(anchor + datetime.timedelta(seconds=LATE_MATERIAL_SLOTS[0])),
+            "last_slot": None, "target_chat_id": cfg["target_chat_id"],
+        }
+
+
+def poll_late_material(state, prov, registry, cfg):
+    """One due meeting per regular cycle, under the existing poller lock."""
+    if not late_runtime_allowed(cfg):
+        return None
+    now = now_sh()
+    due = []
+    for mid, cand in state["candidates"].items():
+        job = cand.get("late_material_retry")
+        if not isinstance(job, dict):
+            continue
+        anchor = parse_dt(cand.get("b_anchor_at"))
+        next_at = parse_dt(job.get("next_at"))
+        if (cand.get("status") != "b_gave_up" or not anchor or not next_at or now < anchor
+                or (now - anchor).total_seconds() >= LATE_MATERIAL_CUTOFF
+                or job.get("target_chat_id") != cfg["target_chat_id"]
+                or not late_occurrence_allowed(mid, cand, prov.get(mid) or {}, registry.get(mid) or {}, cfg)):
+            cand.pop("late_material_retry", None)
+            continue
+        if now >= next_at:
+            due.append((next_at, mid, anchor))
+    cooldown = parse_dt(state.get("b_quota_retry_at"))
+    if not due or (cooldown and now < cooldown):
+        return None
+    if cfg["target_chat_id"] not in e.allowed_group_chat_ids():
+        return None
+    _, mid, anchor = min(due)
+    cand = state["candidates"][mid]
+    job = cand["late_material_retry"]
+    parts = cand.get("b_components") or {}
+    last_slot = job.get("last_slot")
+    elapsed = (now - anchor).total_seconds()
+    eligible_slots = [slot for slot in LATE_MATERIAL_SLOTS if slot <= elapsed
+                      and (last_slot is None or slot > last_slot)]
+    if not eligible_slots:
+        return None
+    slot = max(eligible_slots)
+    future = next((n for n in LATE_MATERIAL_SLOTS if n > slot), None)
+    # Persist the consumed slot before checking any material. An interruption cannot replay it.
+    job.update(last_slot=slot, next_at=iso(anchor + datetime.timedelta(seconds=future)) if future else None)
+    atomic_state_write(state)
+    waiting = []
+    for kind in job.get("pending") or []:
+        if kind not in LATE_MATERIAL_REASONS:
+            continue
+        if (not late_runtime_allowed(cfg)
+                or (now_sh() - anchor).total_seconds() >= LATE_MATERIAL_CUTOFF):
+            break
+        component = parts.get(kind) or {}
+        if not late_source_pending(kind, component):
+            continue
+        try:
+            attempt_b_component(mid, kind, cfg, state, cand, component, slot, dry=False, late=True)
+        except e.PollerQuotaError:
+            waiting.extend(k for k in job["pending"]
+                           if k in LATE_MATERIAL_REASONS and late_source_pending(k, parts.get(k) or {}))
+            break
+        if late_source_pending(kind, component):
+            waiting.append(kind)
+    job["pending"] = list(dict.fromkeys(waiting))
+    if not job["pending"] or not future:
+        cand.pop("late_material_retry", None)
+    cand["b_incomplete"] = [k for k in LATE_MATERIAL_REASONS if (parts.get(k) or {}).get("status") != "verified"]
+    if not cand["b_incomplete"]:
+        cand.update(status="auto_sent", sent_at=iso(), next_check_at=None, last_error=None)
+        cand.pop("b_incomplete", None)
+    atomic_state_write(state)
+    log("b_late_material_checked", meeting_id=mid, slot_seconds=slot, status=cand["status"])
+    return {"meeting_id": mid, "action": "b_late_material_checked"}
+
+
+def attempt_b_component(mid, kind, cfg, state, cand, comp, slot, *, dry, late=False):
+    def checkpoint():
+        atomic_state_write(state)
+    try:
+        e.poller_deliver_component(mid, kind, cfg['target_chat_id'], comp,
+                                   dry_run=dry, checkpoint=checkpoint)
+    except e.PollerQuotaError:
+        if late:
+            comp['last_checked_at'] = iso()  # preserve prior proven source-unready reason
+        else:
+            comp.update(status='quota_backoff', last_error='quota500246', last_checked_at=iso())
+        state['b_quota_retry_at'] = iso(now_sh() + datetime.timedelta(seconds=300))
+        log('b_quota_backoff', meeting_id=mid, kind=kind, retry_at=state['b_quota_retry_at'])
+        atomic_state_write(state)
+        raise
+    except Exception as ex:
+        # Stable diagnostic vocabulary only, never raw SDK/header/token errors.
+        detail = str(ex).lower()
+        reason = next((label for needle, label in (
+            ('no complete readable', 'transcript_not_generated'),
+            ('metadata incomplete', 'source_metadata_incomplete'),
+            ('incomplete transcript', 'transcript_incomplete'),
+            ('readback', 'delivery_readback_unverified'),
+            ('blind resend', 'delivery_outcome_uncertain'),
+            ('timed out', 'delivery_timeout'),
+            ('hash mismatch', 'prepared_source_changed'),
+            ('filename', 'native_filename_unavailable'),
+        ) if needle in detail), 'operation_failed')
+        comp['last_error'] = type(ex).__name__ + ':' + reason
+        old, _, _ = e.load_auto_send_ledger(mid, kind, cfg['target_chat_id'])
+        comp['status'] = 'uncertain' if old else 'delivery_failed' if comp.get('ready_at') else 'not_ready'
+    comp['last_checked_at'] = iso()
+    atomic_state_write(state)
+    log('b_component', meeting_id=mid, kind=kind, status=comp.get('status'),
+        first_ready_at=comp.get('ready_at'), sent_verified_at=comp.get('sent_verified_at'),
+        reason=comp.get('last_error'), slot_seconds=slot, b_attempts=cand.get('b_attempts', 0))
+
+
+def process_candidate(mid, ended_meta, prov, cfg, state, force=False, registry_entry=None):
     cand = candidate_record(state, mid)
     # 历史双附件均已送达的会议视为完成，不因改版补发录播。
     if cand.get('status') not in TERMINAL_STATUSES:
@@ -353,6 +518,8 @@ def process_candidate(mid, ended_meta, prov, cfg, state, force=False):
         init_b_window(cand, cand.get('a_confirmed_at') or iso())
     if b_expired(cand):
         finish_b_incomplete(cand, 'b_deadline_30m_incomplete')
+        if not force:
+            register_late_material(mid, cand, prov, registry_entry or {}, cfg)
         atomic_state_write(state)
         log('b_incomplete', meeting_id=mid, missing=cand['b_incomplete'])
         return {'meeting_id': mid, 'action': 'b_gave_up'}
@@ -381,44 +548,18 @@ def process_candidate(mid, ended_meta, prov, cfg, state, force=False):
             continue
         if b_expired(cand):
             break
-        def checkpoint():
-            atomic_state_write(state)
         try:
-            e.poller_deliver_component(mid, kind, cfg['target_chat_id'], comp,
-                                       dry_run=dry, checkpoint=checkpoint)
+            attempt_b_component(mid, kind, cfg, state, cand, comp, slot, dry=dry)
         except e.PollerQuotaError:
-            comp.update(status='quota_backoff', last_error='quota500246', last_checked_at=iso())
-            state['b_quota_retry_at'] = iso(now_sh() + datetime.timedelta(seconds=300))
-            log('b_quota_backoff', meeting_id=mid, kind=kind, retry_at=state['b_quota_retry_at'])
-            atomic_state_write(state)
             break
-        except Exception as ex:
-            # Stable diagnostic vocabulary only, never raw SDK/header/token errors.
-            detail = str(ex).lower()
-            reason = next((label for needle, label in (
-                ('no complete readable', 'transcript_not_generated'),
-                ('metadata incomplete', 'source_metadata_incomplete'),
-                ('incomplete transcript', 'transcript_incomplete'),
-                ('readback', 'delivery_readback_unverified'),
-                ('blind resend', 'delivery_outcome_uncertain'),
-                ('timed out', 'delivery_timeout'),
-                ('hash mismatch', 'prepared_source_changed'),
-                ('filename', 'native_filename_unavailable'),
-            ) if needle in detail), 'operation_failed')
-            comp['last_error'] = type(ex).__name__ + ':' + reason
-            old, _, _ = e.load_auto_send_ledger(mid, kind, cfg['target_chat_id'])
-            comp['status'] = 'uncertain' if old else 'delivery_failed' if comp.get('ready_at') else 'not_ready'
-        comp['last_checked_at'] = iso()
-        atomic_state_write(state)
-        log('b_component', meeting_id=mid, kind=kind, status=comp.get('status'),
-            first_ready_at=comp.get('ready_at'), sent_verified_at=comp.get('sent_verified_at'),
-            reason=comp.get('last_error'), slot_seconds=slot, b_attempts=cand['b_attempts'])
     if all((parts.get(k) or {}).get('status') == 'verified' for k in ('transcript', 'recording_link')):
         cand.update(status='auto_sent', sent_at=iso(), next_check_at=None, last_error=None)
         cand.pop('b_incomplete', None)
         log('auto_sent', meeting_id=mid, independent_components=True, b_attempts=cand['b_attempts'])
-    elif b_expired(cand) or cand['b_attempts'] >= B_MAX_ATTEMPTS:
+    elif cand['status'] == 'b_gave_up' or b_expired(cand) or cand['b_attempts'] >= B_MAX_ATTEMPTS:
         finish_b_incomplete(cand, 'b_window_incomplete')
+        if not force:
+            register_late_material(mid, cand, prov, registry_entry or {}, cfg)
         log('b_incomplete', meeting_id=mid, missing=cand['b_incomplete'])
     else:
         cand['status'] = 'partial'
@@ -684,7 +825,12 @@ def run_once(force_meeting_id=None, force_send=False):
                     continue
             meta = ended.get(mid) or {'meeting_id': mid}
             force = bool(force_meeting_id and mid == str(force_meeting_id))
-            results.append(process_candidate(mid, meta, p, cfg, state, force=force))
+            results.append(process_candidate(mid, meta, p, cfg, state, force=force, registry_entry=registry.get(mid)))
+
+        if not force_meeting_id and not force_send:
+            late = poll_late_material(state, prov, registry, cfg)
+            if late:
+                results.append(late)
 
 
         state['updated_at'] = iso()

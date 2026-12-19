@@ -223,3 +223,54 @@ class EntryTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class RecordingNodePreflightTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        cli = root / "openclaw"
+        cli.write_text("#!/usr/bin/env node\n", encoding="utf-8")
+        cli.chmod(0o700)
+        self.ledger = root / "ledger.json"
+        self.node_bin = str(root / "node-bin")
+        self.run = mock.Mock(return_value=SimpleNamespace(returncode=0, stdout='{"message_id":"om_fixture"}'))
+        self.which = mock.Mock(return_value=None)
+        shared = [
+            (service, "CLI", str(cli)), (service, "NODE", self.node_bin),
+            (service, "AUTO_SEND_LEDGER", root),
+            (service, "resolve_poller_target", mock.Mock(return_value={"chat_id": "oc_fixture", "cli_target": "chat:oc_fixture"})),
+            (service, "is_feishu_assistant_created", mock.Mock(return_value=True)),
+            (service, "permitted", mock.Mock(return_value={"mark": "company"})),
+            (service, "load_auto_send_ledger", mock.Mock(return_value=(None, "ledger", self.ledger))),
+            (service.shutil, "which", self.which), (service.subprocess, "run", self.run),
+            (service, "read_feishu_message", mock.Mock(return_value={"msg_type": "text"})),
+            (service, "_text_readback_ok", mock.Mock(return_value=True)),
+        ]
+        for module, name, value in shared:
+            patcher = mock.patch.object(module, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def send(self, **kwargs):
+        return service.poller_send_text("991001", "oc_fixture", "示例录播链接 example.test",
+                                        expected_substr="example.test", **kwargs)
+
+    def test_node_missing_does_not_reserve_or_launch(self):
+        with self.assertRaisesRegex(RuntimeError, "recording_cli_node_unavailable"):
+            self.send()
+        self.assertFalse(self.ledger.exists())
+        self.run.assert_not_called()
+        self.assertEqual(self.send(dry_run=True)["status"], "dry-run-would-send-text")
+        self.assertEqual(self.which.call_count, 1)
+
+    def test_launcher_gets_configured_node_path_before_real_send(self):
+        self.which.return_value = self.node_bin + "/node"
+        result = self.send()
+        self.assertEqual(result["status"], "text-message-readback-verified")
+        path = self.run.call_args.kwargs["env"]["PATH"]
+        self.assertTrue(path.startswith(self.node_bin + ":"))
+        self.which.assert_called_once_with("node", path=path)
+        self.assertEqual(self.send()["status"], "text-message-readback-verified")
+        self.run.assert_called_once()

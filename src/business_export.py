@@ -1,7 +1,7 @@
 """Fixed-source/fixed-recipient export tools for exclusive-owner gateway only.
 Not a team identity adapter; no arbitrary paths, receivers or actor claims accepted.
 """
-import pathlib,json,os,re,hashlib,subprocess,datetime,tempfile
+import pathlib,json,os,re,hashlib,subprocess,datetime,tempfile,shutil
 from settings import CODE_DIR, DATA_DIR, SOURCE_ARCHIVE_DIR, EXPORT_DIR, OWNER_OPEN_ID, OPENCLAW_CLI, NODE_BIN, OPENCLAW_CONFIG, OPENCLAW_AUTOMATION_CONFIG, SECRETS_FILE, AUTO_SEND_GROUP_ID
 BASE=DATA_DIR
 SOURCE=SOURCE_ARCHIVE_DIR
@@ -1064,6 +1064,23 @@ def _text_readback_ok(rb, expected_substr, dest):
  return feishu_delivery.text_readback_ok(rb,expected_substr,dest)
 
 
+def recording_send_environment():
+ """Resolve local CLI prerequisites before reserving a possibly-sent receipt."""
+ if not os.access(CLI, os.X_OK):
+  raise RuntimeError('recording_cli_not_executable')
+ with pathlib.Path(CLI).open('rb') as script:
+  header=script.readline(256)
+ env=os.environ.copy()
+ env['PATH']=os.pathsep.join((NODE, '/opt/homebrew/bin', '/usr/bin', '/bin'))
+ # The deployed OpenClaw launcher uses /usr/bin/env node; native wrappers do not.
+ if header.startswith(b'#!'):
+  command=header[2:].split()
+  if (command and command[0].rsplit(b'/', 1)[-1]==b'env' and b'node' in command[1:]
+      and not shutil.which('node', path=env['PATH'])):
+   raise RuntimeError('recording_cli_node_unavailable')
+ return env
+
+
 def poller_send_text(meeting_id, target_chat_id, text, *, expected_substr, dry_run=False, kind='recording_link'):
  """Send the three-line card to the allowlisted group; ledger by meeting_id+kind.
  Verify the readback is text or post (t281u) and contains expected_substr."""
@@ -1103,9 +1120,9 @@ def poller_send_text(meeting_id, target_chat_id, text, *, expected_substr, dry_r
    raise RuntimeError('Auto-send prior text candidate unverified; refusing blind resend for '+mid+'/'+kind)
   if old:
    raise RuntimeError('Auto-send text outcome uncertain; no message ID; refusing blind resend')
+  env=recording_send_environment()
   identity={'identity':POLLER_IDENTITY,'meeting_id':mid,'kind':kind,'target':dest['cli_target'],'chat_id':dest['chat_id']}
   atomic_json(ledger, dict(identity, phase='reserved', result={}))
-  env=os.environ.copy()
   proc=subprocess.run([CLI,'message','send','--channel','feishu','--target',dest['cli_target'],'--message',text,'--json'],capture_output=True,text=True,env=env,timeout=90)
   if proc.returncode!=0:
    raise RuntimeError('feishu text send failed: '+(proc.stderr or proc.stdout)[:500])

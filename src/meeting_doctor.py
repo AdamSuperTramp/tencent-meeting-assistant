@@ -175,10 +175,16 @@ def diagnose(mid, scheduled_start, data_dir, config_path):
                   if not ended and not (isinstance(tracking, str) and tracking in TERMINAL) else None)
         next_b = (timestamp(cand.get("next_check_at"))
                   if ended and not (isinstance(tracking, str) and tracking in TERMINAL) else None)
-        if next_b and (quota := timestamp(state.get("b_quota_retry_at"))):
+        quota = timestamp(state.get("b_quota_retry_at"))
+        if next_b and quota:
             next_b = max(next_b, quota)
+        next_late = (timestamp(obj(cand.get("late_material_retry")).get("next_at"))
+                     if tracking == "b_gave_up" and cfg.get("late_material_retry_enabled", True) is True else None)
+        if next_late and quota:
+            next_late = max(next_late, quota)
         next_brain = timestamp(out["brain"]["retry_at"])
-        due = {stage: dt for stage, dt in (("tencent_end", next_a), ("feishu", next_b), ("brain", next_brain)) if dt}
+        due = {stage: dt for stage, dt in (("tencent_end", next_a), ("feishu", next_b),
+                                           ("feishu_late_material", next_late), ("brain", next_brain)) if dt}
         out["existing_due"] = {stage: dt.isoformat() for stage, dt in due.items()}
         if due:
             stage = min(due, key=due.get)
