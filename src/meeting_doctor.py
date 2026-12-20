@@ -176,6 +176,8 @@ def diagnose(mid, scheduled_start, data_dir, config_path):
         next_b = (timestamp(cand.get("next_check_at"))
                   if ended and not (isinstance(tracking, str) and tracking in TERMINAL) else None)
         quota = timestamp(state.get("b_quota_retry_at"))
+        if next_a and quota:
+            next_a = max(next_a, quota)
         if next_b and quota:
             next_b = max(next_b, quota)
         next_late = (timestamp(obj(cand.get("late_material_retry")).get("next_at"))

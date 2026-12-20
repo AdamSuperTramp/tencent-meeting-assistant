@@ -116,6 +116,14 @@ def new_chat(attachment, token, message):
     raise ValueError("missing_chat_receipt")
 
 
+def retry_later(job, reason):
+    """仅在尚未写入或服务明确拒绝时重试，避免长期配置错误消耗大量请求。"""
+    failures = job.get('failures', 0) + 1 if job.get('reason') == reason else 1
+    delays = (60, 120, 300, 600, 900) if reason == 'connection_unavailable' else (300, 600, 1200, 1800, 3600)
+    delay = delays[min(failures, len(delays)) - 1]
+    job.update(status="retry", reason=reason, failures=failures, retry_at=time.time() + delay)
+
+
 def deliver(mid, export_id, job, save):
     """外部写入前持久化，未收到确定回执时不重发。"""
     if job.get("status") in ("accepted", "uncertain", "uploading", "opening"):
@@ -132,7 +140,7 @@ def deliver(mid, export_id, job, save):
         if not attachment:
             name, content = transcript_file(mid, export_id)
     except (OSError, ValueError, KeyError, TypeError):
-        job.update(status="retry", reason="credential_or_export_unavailable", retry_at=time.time() + 300)
+        retry_later(job, "credential_or_export_unavailable")
         save()
         return
     try:
@@ -148,11 +156,12 @@ def deliver(mid, export_id, job, save):
         save()
         conv = new_chat(attachment, token, material_message(name))
     except Rejected as exc:
-        job.update(status="retry", reason=str(exc), retry_at=time.time() + 300)
+        retry_later(job, str(exc))
     except (OSError, http.client.HTTPException, ValueError, TypeError, KeyError, AttributeError):
         job.update(status="uncertain", reason="receipt_unconfirmed")
     else:
         job.update(status="accepted", conversation_id=conv, accepted_at=time.time())
+        job.pop("failures", None)
         job.pop("reason", None)
         job.pop("retry_at", None)
     save()
