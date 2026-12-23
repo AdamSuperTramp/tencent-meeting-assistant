@@ -52,6 +52,28 @@ class AccessTests(unittest.TestCase):
         cfg['channels']['feishu']['groupAllowFrom'].append('oc_other')
         self.assertFalse(bridge.exclusive_owner(cfg))
 
+    def test_isolated_non_main_agent_allowed_but_mcp_agent_rejected(self):
+        cfg = json.loads(bridge.CONFIG.read_text())
+        cfg['agents']['entries']['wechat'] = {
+            'tools': {'allow': ['read', 'write', 'memory_search']},
+        }
+        self.assertTrue(bridge.exclusive_owner(cfg))
+        for bad_tools in (
+            {'allow': ['read', 'bundle-mcp']},
+            {'allow': ['*']},
+            {'allow': ['mcp:tencent-meeting']},
+            {},
+        ):
+            cfg['agents']['entries']['wechat'] = {'tools': bad_tools}
+            self.assertFalse(bridge.exclusive_owner(cfg))
+
+    def test_routed_rpc_audits_guard_denial(self):
+        with mock.patch.object(bridge, 'guard', side_effect=PermissionError('boundary')), \
+             mock.patch.object(bridge, 'audit') as audit:
+            with self.assertRaises(PermissionError):
+                bridge.routed_rpc({'method': 'tools/list', 'params': {}})
+            audit.assert_called_once_with({'method': 'tools/list', 'params': {}}, 'deny-boundary')
+
     def test_missing_session_rejected_before_network(self):
         with mock.patch.object(bridge, 'guarded_rpc') as remote:
             with self.assertRaises(PermissionError):

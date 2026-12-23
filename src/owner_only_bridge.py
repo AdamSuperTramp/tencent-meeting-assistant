@@ -9,6 +9,21 @@ from settings import CODE_DIR, DATA_DIR, OWNER_OPEN_ID, OPENCLAW_CONFIG, TRUSTED
 from tencent_client import unwrap_version_notice
 OWNER=OWNER_OPEN_ID
 CONFIG=OPENCLAW_CONFIG
+def _non_main_agent_isolated(agent):
+    if not isinstance(agent, dict):
+        return False
+    tools = agent.get('tools')
+    if not isinstance(tools, dict):
+        return False
+    allow = tools.get('allow')
+    if not isinstance(allow, list) or not all(isinstance(x, str) and x.strip() for x in allow):
+        return False
+    for item in allow:
+        low = item.strip().lower()
+        if low in ('*', 'bundle-mcp', 'tencent-meeting') or 'mcp' in low or 'tencent-meeting' in low:
+            return False
+    return True
+
 def exclusive_owner(c):
     channels=c.get('channels',{});f=channels.get('feishu',{})
     # DM stays owner-only. A fixed group allowlist is admitted only with @mention;
@@ -22,16 +37,22 @@ def exclusive_owner(c):
         and set(f.get('groupAllowFrom',[])) == TRUSTED_GROUP_IDS
         and bool(TRUSTED_GROUP_IDS)
     )
+    entries = c.get('agents', {}).get('entries', {})
+    agents_ok = (isinstance(entries, dict) and 'main' in entries
+                 and all(_non_main_agent_isolated(v) for k, v in entries.items() if k != 'main'))
     return (f.get('enabled') is True and f.get('dmPolicy')=='allowlist'
         and f.get('allowFrom')==[OWNER] and groups_ok
         and not any(k!='feishu' and v.get('enabled',False) for k,v in channels.items() if isinstance(v,dict))
-        and set(c.get('agents',{}).get('entries',{}))=={'main'})
+        and agents_ok)
 def guard():
-    try:ok=exclusive_owner(json.loads(CONFIG.read_text()))
-    except Exception:ok=False
-    tools=json.loads(CONFIG.read_text()).get('agents',{}).get('entries',{}).get('main',{}).get('tools',{})
-    required={'group:runtime','group:fs','message','sessions_spawn','sessions_send','gateway','nodes','browser','cron'}
-    ok=ok and set(tools.get('allow',[])) in ({'bundle-mcp'},{'bundle-mcp','feishu_app_scopes'}) and required.issubset(set(tools.get('deny',[])))
+    try:
+        cfg=json.loads(CONFIG.read_text())
+        ok=exclusive_owner(cfg)
+        tools=cfg.get('agents',{}).get('entries',{}).get('main',{}).get('tools',{})
+        required={'group:runtime','group:fs','message','sessions_spawn','sessions_send','gateway','nodes','browser','cron'}
+        ok=ok and set(tools.get('allow',[])) in ({'bundle-mcp'},{'bundle-mcp','feishu_app_scopes'}) and required.issubset(set(tools.get('deny',[])))
+    except Exception:
+        ok=False
     if not ok:raise PermissionError('Owner-only admission boundary changed; team MCP identity adapter is not implemented')
 s=importlib.util.spec_from_file_location('owner_bridge',str(CODE_DIR/'tencent_meeting_mcp_bridge.py'))
 b=importlib.util.module_from_spec(s);s.loader.exec_module(b);original=b.rpc
@@ -209,7 +230,11 @@ def _mark_cancelled_local(params, rpc_response):
 
 
 def routed_rpc(body):
-    guard()
+    try:
+        guard()
+    except Exception:
+        audit(body, 'deny-boundary')
+        raise
     method=body.get('method');params=body.get('params') or {};name=params.get('name')
     if method == 'tools/call':
         ctx = _feishu_request_meta(params)
