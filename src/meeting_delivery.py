@@ -77,7 +77,11 @@ def status(service, args):
 
 
 def retry(service, args):
-    from post_meeting_poller import explicit_meeting_ended
+    from post_meeting_poller import (
+        ended_history_match, explicit_meeting_ended,
+        eligible_for_auto_send, local_start_time, now_sh,
+    )
+    from tencent_client import PollerQuotaError
     mid, target = authorize(service, args)
     kind = args.get("kind")
     if kind not in (*KINDS, "missing"):
@@ -96,16 +100,25 @@ def retry(service, args):
         path = folder / "post-meeting-poller-state.json"
         state = json.loads(path.read_text()) if path.exists() else {"version": 1, "candidates": {}}
         provenance = service.load_feishu_created_provenance().get("meetings", {}).get(mid, {})
-        from post_meeting_poller import eligible_for_auto_send
         if not eligible_for_auto_send(mid, provenance, cfg)[0] or cfg.get("target_chat_id") != target:
             raise PermissionError("该会议未授权向自动投递目标群发送")
         cand = state.setdefault("candidates", {}).setdefault(mid, {})
         if not cand.get("a_ended_confirmed"):
             info = service.mcp_call("get_meeting", {"meeting_id": mid, "is_compact": True})
-            rows = info.get("meeting_info_list") or []
-            if not rows or not explicit_meeting_ended(rows[0])[0]:
+            rows = (info or {}).get("meeting_info_list") or []
+            meta = next((row for row in rows if isinstance(row, dict) and str(row.get("meeting_id") or "") == mid), None)
+            ended_ok, why = explicit_meeting_ended(meta)
+            if not ended_ok and why == "no_explicit_ended_status" and meta is not None:
+                start = local_start_time(mid, provenance, {}, cand)
+                history = ended_history_match(mid, meta, start, now_sh(), lambda n, a: service.mcp_call(n, a))
+                if history is not None:
+                    ended_ok, why = True, "exact_match_in_tencent_ended_history"
+            if not ended_ok:
                 raise RuntimeError("尚未确认会议已结束")
+            confirmed = now_sh().isoformat()
             cand["a_ended_confirmed"] = True
+            cand["a_ended_why"] = why
+            cand["a_confirmed_at"] = cand.get("a_confirmed_at") or confirmed
         selected = KINDS if kind == "missing" else (kind,)
         for item in selected:
             comp = cand.setdefault("b_components", {}).setdefault(item, {})
@@ -115,13 +128,31 @@ def retry(service, args):
                 service._atomic_json_write(path, state)
             try:
                 service.poller_deliver_component(mid, item, target, comp, checkpoint=checkpoint)
-            except Exception:
+            except PollerQuotaError:
+                state["b_quota_retry_at"] = (now_sh() + datetime.timedelta(seconds=300)).isoformat()
+                if not (comp.get("status") == "not_ready" and comp.get("last_error")):
+                    comp.update(status="quota_backoff", last_error="quota500246")
+            except Exception as ex:
                 ledger, _, _ = service.load_auto_send_ledger(mid, item, target)
-                comp["status"] = "uncertain" if ledger else "delivery_failed"
+                detail = str(ex).lower()
+                reason = next((label for needle, label in (
+                    ("no complete readable", "transcript_not_generated"),
+                    ("metadata incomplete", "source_metadata_incomplete"),
+                    ("incomplete transcript", "transcript_incomplete"),
+                    ("readback", "delivery_readback_unverified"),
+                    ("blind resend", "delivery_outcome_uncertain"),
+                    ("timed out", "delivery_timeout"),
+                    ("hash mismatch", "prepared_source_changed"),
+                    ("filename", "native_filename_unavailable"),
+                ) if needle in detail), "operation_failed")
+                comp["last_error"] = type(ex).__name__ + ":" + reason
+                comp["status"] = "uncertain" if ledger else "delivery_failed" if comp.get("ready_at") else "not_ready"
             checkpoint()
         if all(cand.get("b_components", {}).get(item, {}).get("status") == "verified" for item in KINDS):
             cand["status"] = "auto_sent"
             cand["next_check_at"] = None
+            cand.pop("late_material_retry", None)
+            cand.pop("b_incomplete", None)
         state["updated_at"] = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).isoformat()
         service._atomic_json_write(path, state)
         return read_status(service, mid, target, state)

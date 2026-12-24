@@ -143,3 +143,15 @@ class LateMaterialTests(unittest.TestCase):
         self.assertIsNotNone(self.tick(60))
         self.assertEqual([call.args[1] for call in self.deliver.call_args_list],
                          ["transcript", "recording_link", "recording_link"])
+
+    def test_pause_mid_loop_preserves_remaining_pending_and_idle_check(self):
+        self.timeout()
+        self.assertFalse(poller.late_material_due(self.state, self.cfg, ANCHOR + timedelta(minutes=35)))
+        self.assertTrue(poller.late_material_due(self.state, self.cfg, ANCHOR + timedelta(minutes=45)))
+
+        def pause_after_first(_mid, _kind, _target, _comp, **_kwargs):
+            poller.CONFIG_PATH.with_name("post-meeting-poller.PAUSED").touch()
+
+        self.deliver.side_effect = pause_after_first
+        self.assertIsNotNone(self.tick(45))
+        self.assertEqual(self.candidate["late_material_retry"]["pending"], ["transcript", "recording_link"])

@@ -7,53 +7,13 @@ access is NOT a security boundary; this is channel containment, not per-user dat
 import pathlib,json,importlib.util,datetime,os
 from settings import CODE_DIR, DATA_DIR, OWNER_OPEN_ID, OPENCLAW_CONFIG, TRUSTED_GROUP_IDS
 from tencent_client import unwrap_version_notice
+import admission_guard
 OWNER=OWNER_OPEN_ID
 CONFIG=OPENCLAW_CONFIG
-def _non_main_agent_isolated(agent):
-    if not isinstance(agent, dict):
-        return False
-    tools = agent.get('tools')
-    if not isinstance(tools, dict):
-        return False
-    allow = tools.get('allow')
-    if not isinstance(allow, list) or not all(isinstance(x, str) and x.strip() for x in allow):
-        return False
-    for item in allow:
-        low = item.strip().lower()
-        if low in ('*', 'bundle-mcp', 'tencent-meeting') or 'mcp' in low or 'tencent-meeting' in low:
-            return False
-    return True
-
 def exclusive_owner(c):
-    channels=c.get('channels',{});f=channels.get('feishu',{})
-    # DM stays owner-only. A fixed group allowlist is admitted only with @mention;
-    # open groups are never admitted. This does not provide per-member data ACL.
-    gp=f.get('groupPolicy')
-    groups_ok = (gp=='disabled') or (
-        gp=='allowlist'
-        and f.get('requireMention') is True
-        and isinstance(f.get('groupAllowFrom'), list)
-        and all(isinstance(x,str) and x.startswith('oc_') for x in f.get('groupAllowFrom',[]))
-        and set(f.get('groupAllowFrom',[])) == TRUSTED_GROUP_IDS
-        and bool(TRUSTED_GROUP_IDS)
-    )
-    entries = c.get('agents', {}).get('entries', {})
-    agents_ok = (isinstance(entries, dict) and 'main' in entries
-                 and all(_non_main_agent_isolated(v) for k, v in entries.items() if k != 'main'))
-    return (f.get('enabled') is True and f.get('dmPolicy')=='allowlist'
-        and f.get('allowFrom')==[OWNER] and groups_ok
-        and not any(k!='feishu' and v.get('enabled',False) for k,v in channels.items() if isinstance(v,dict))
-        and agents_ok)
+    return admission_guard.exclusive_owner(c, OWNER, TRUSTED_GROUP_IDS)
 def guard():
-    try:
-        cfg=json.loads(CONFIG.read_text())
-        ok=exclusive_owner(cfg)
-        tools=cfg.get('agents',{}).get('entries',{}).get('main',{}).get('tools',{})
-        required={'group:runtime','group:fs','message','sessions_spawn','sessions_send','gateway','nodes','browser','cron'}
-        ok=ok and set(tools.get('allow',[])) in ({'bundle-mcp'},{'bundle-mcp','feishu_app_scopes'}) and required.issubset(set(tools.get('deny',[])))
-    except Exception:
-        ok=False
-    if not ok:raise PermissionError('Owner-only admission boundary changed; team MCP identity adapter is not implemented')
+    admission_guard.guard(CONFIG, OWNER, TRUSTED_GROUP_IDS)
 s=importlib.util.spec_from_file_location('owner_bridge',str(CODE_DIR/'tencent_meeting_mcp_bridge.py'))
 b=importlib.util.module_from_spec(s);s.loader.exec_module(b);original=b.rpc
 def guarded_rpc(body):

@@ -28,7 +28,7 @@ def post(path, body, content_type, token):
             "Content-Type": content_type,
         })
         response = conn.getresponse()
-        if response.status in (400, 401, 403, 404, 413, 415, 422, 429):
+        if response.status in (400, 401, 403, 404, 413, 415, 422, 429, 502, 503, 504):
             raise Rejected("HTTP_" + str(response.status))
         if response.status != 200 and response.status != 201 and response.status != 202:
             raise ValueError("unexpected_http_status")

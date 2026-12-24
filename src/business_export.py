@@ -2,7 +2,7 @@
 Not a team identity adapter; no arbitrary paths, receivers or actor claims accepted.
 """
 import pathlib,json,os,re,hashlib,subprocess,datetime,tempfile,shutil
-from settings import CODE_DIR, DATA_DIR, SOURCE_ARCHIVE_DIR, EXPORT_DIR, OWNER_OPEN_ID, OPENCLAW_CLI, NODE_BIN, OPENCLAW_CONFIG, OPENCLAW_AUTOMATION_CONFIG, SECRETS_FILE, AUTO_SEND_GROUP_ID
+from settings import CODE_DIR, DATA_DIR, SOURCE_ARCHIVE_DIR, EXPORT_DIR, OWNER_OPEN_ID, OPENCLAW_CLI, NODE_BIN, OPENCLAW_CONFIG, OPENCLAW_AUTOMATION_CONFIG, SECRETS_FILE, AUTO_SEND_GROUP_ID, TRUSTED_GROUP_IDS
 BASE=DATA_DIR
 SOURCE=SOURCE_ARCHIVE_DIR
 OUT=EXPORT_DIR
@@ -11,6 +11,7 @@ CLI=OPENCLAW_CLI
 NODE=NODE_BIN
 CONFIG=OPENCLAW_CONFIG
 from tencent_client import rpc as tencent_rpc, check_quota, PollerQuotaError, unwrap_version_notice
+import admission_guard
 import feishu_delivery
 from contextvars import ContextVar
 REQUEST_CONTEXT=ContextVar('feishu_request_context',default=None)
@@ -21,10 +22,7 @@ def owner_context():
  # Fixed server-side admission context, NEVER a tool argument. No authenticated
  # per-turn member identity exists in this stdio server. Fail closed unless the
  # entire gateway remains exclusive-owner with locked tools.
- spec=__import__('importlib.util',fromlist=['']).spec_from_file_location('export_admission',CODE_DIR/'owner_only_bridge.py')
- module=__import__('importlib.util',fromlist=['']).module_from_spec(spec)
- spec.loader.exec_module(module)
- module.guard()
+ admission_guard.guard(CONFIG, OWNER, TRUSTED_GROUP_IDS)
  return 'fixed-owner-only'
 
 def allowed_group_chat_ids():
@@ -674,6 +672,28 @@ AI_GROUP_CHAT_ID = AUTO_SEND_GROUP_ID
 POLLER_IDENTITY = 'post-meeting-poller-v1'
 
 
+def _extract_feishu_message_id(stdout):
+ dec=json.JSONDecoder()
+ text=stdout or ''
+ objs=[]
+ for i,ch in enumerate(text):
+  if ch=='{':
+   try:objs.append(dec.raw_decode(text[i:])[0])
+   except Exception:pass
+ def find_id(o):
+  if isinstance(o,dict):
+   for k,v in o.items():
+    if k in ('messageId','message_id','id') and isinstance(v,str) and re.fullmatch(r'om_[a-zA-Z0-9_-]+',v):
+     return v
+    found=find_id(v)
+    if found: return found
+  elif isinstance(o,list):
+   for x in o:
+    found=find_id(x)
+    if found: return found
+  return None
+ return find_id(objs)
+
 def deliver_recording_link(args):
  """Manual Feishu ask: send only the recording share card text to same chat. No MD attachments."""
  keys=set(args)
@@ -733,26 +753,13 @@ def deliver_recording_link(args):
    result.update(status='text-message-readback-verified',chat_id=rb.get('chat_id'),msg_type=rb.get('msg_type'))
    atomic_json(ledger,dict(old,phase=result['status'],result=result))
    return {'verified':True,'idempotent_replay':True,'delivery_kind':dest['kind'],'chat_id':dest.get('chat_id'),'message_id':msg_id,'status':result['status'],'reply_instruction':'NO_REPLY'}
+  env=recording_send_environment()
   identity={'identity':POLLER_IDENTITY,'kind':kind,'meeting_id':mid,'target':dest['cli_target'],'card_text':card}
   atomic_json(ledger,dict(identity,phase='reserved',result={}))
-  env=os.environ.copy()
   proc=subprocess.run([CLI,'message','send','--channel','feishu','--target',dest['cli_target'],'--message',card,'--json'],capture_output=True,text=True,env=env,timeout=90)
   if proc.returncode!=0:
    raise RuntimeError('录播链接发送失败')
-  try: payload=json.loads(proc.stdout or '{}')
-  except Exception: payload={}
-  def find_id(o):
-   if isinstance(o,dict):
-    for k,v in o.items():
-     if k in ('messageId','message_id','id') and isinstance(v,str) and v.startswith('om_'): return v
-     found=find_id(v)
-     if found: return found
-   if isinstance(o,list):
-    for x in o:
-     found=find_id(x)
-     if found: return found
-   return None
-  msg_id=find_id(payload)
+  msg_id=_extract_feishu_message_id(proc.stdout)
   if not msg_id:
    raise RuntimeError('录播链接发送失败：无 message_id')
   atomic_json(ledger,dict(identity,phase='sent-unverified',result={'message_id':msg_id,'view_address':url}))
@@ -967,8 +974,11 @@ def pick_cloud_recording_for_share(meeting_id):
    url=(f.get('view_address') or '').split('?',1)[0].strip()
    if is_crm_review_share_url(url) and not crm_view:
     crm_view=url; chosen_crm=r
+    break
    elif ('/crw/' in url) and is_stable_recording_share_url(url) and not crw_view:
     crw_view=url; chosen_crw=r
+  if crm_view:
+   break
  if crm_view:
   chosen=chosen_crm; view=crm_view; url_kind='crm'
  elif crw_view:
@@ -1014,6 +1024,7 @@ def pick_cloud_recording_for_share(meeting_id):
   'manual_card_text': card,
   'card_text': card,
   'all_record_ids_for_acl': sorted({str(x.get('meeting_record_id')) for x in rows if x.get('meeting_record_id')} | {str(chosen.get('meeting_record_id'))}),
+  'record_states': {str(r.get('meeting_record_id')): str(r.get('state') or '') for r in (meeting.get('records') or []) if isinstance(r, dict) and r.get('meeting_record_id') is not None},
   'record_start_time': start.isoformat() if start else None,
   'record_end_time': end.isoformat() if end else None,
   'duration_seconds': int(dur) if dur is not None else None,
@@ -1038,12 +1049,15 @@ def recording_share_ready(meeting_id):
   if not picked.get('card_text') or not is_stable_recording_share_url(picked.get('view_address')):
    return {'ok':False,'error': picked.get('auto_card_blocked') or 'missing_actual_record_time_window','picked':{k:picked.get(k) for k in ('view_address','meeting_record_id','manual_card_text','card_text','url_kind','date_source') if k in picked}}
   acl_ids=picked.get('all_record_ids_for_acl') or [picked['meeting_record_id']]
-  info=mcp_call('get_meeting',{'meeting_id':mid,'is_compact':True}) or {}
-  if isinstance(info,dict) and info.get('error_info'):
-   return {'ok':False,'error':'mcp_error','detail':info.get('error_info')}
-  states={}
-  for r in ((info.get('meeting_info_list') or [{}])[0].get('records') or []):
-   states[str(r.get('meeting_record_id'))]=str(r.get('state') or '')
+  if isinstance(picked.get('record_states'), dict):
+   states=picked['record_states']
+  else:
+   info=mcp_call('get_meeting',{'meeting_id':mid,'is_compact':True}) or {}
+   if isinstance(info,dict) and info.get('error_info'):
+    return {'ok':False,'error':'mcp_error','detail':info.get('error_info')}
+   states={}
+   for r in ((info.get('meeting_info_list') or [{}])[0].get('records') or []):
+    states[str(r.get('meeting_record_id'))]=str(r.get('state') or '')
   ready_ids=[]; waiting=[]
   for rid in acl_ids:
    st=states.get(rid,'')
@@ -1126,25 +1140,7 @@ def poller_send_text(meeting_id, target_chat_id, text, *, expected_substr, dry_r
   proc=subprocess.run([CLI,'message','send','--channel','feishu','--target',dest['cli_target'],'--message',text,'--json'],capture_output=True,text=True,env=env,timeout=90)
   if proc.returncode!=0:
    raise RuntimeError('feishu text send failed: '+(proc.stderr or proc.stdout)[:500])
-  # parse message id
-  msg_id=None
-  try:
-   payload=json.loads(proc.stdout or '{}')
-  except Exception:
-   payload={}
-  def find_id(o):
-   if isinstance(o,dict):
-    for k,v in o.items():
-     if k in ('messageId','message_id','id') and isinstance(v,str) and v.startswith('om_'):
-      return v
-     found=find_id(v)
-     if found: return found
-   if isinstance(o,list):
-    for x in o:
-     found=find_id(x);
-     if found: return found
-   return None
-  msg_id=find_id(payload)
+  msg_id=_extract_feishu_message_id(proc.stdout)
   if not msg_id:
    # sometimes nested under result
    raise RuntimeError('feishu text send missing message_id: '+(proc.stdout or '')[:500])

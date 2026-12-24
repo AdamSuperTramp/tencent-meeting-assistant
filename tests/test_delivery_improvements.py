@@ -296,3 +296,86 @@ class RecordingNodePreflightTests(unittest.TestCase):
         self.which.assert_called_once_with("node", path=path)
         self.assertEqual(self.send()["status"], "text-message-readback-verified")
         self.run.assert_called_once()
+
+    def test_noisy_stdout_extracts_message_id_and_manual_preflight(self):
+        self.run.return_value = SimpleNamespace(
+            returncode=0,
+            stdout='[warn] plugin init\n{"payload":{"messageId":"om_noisy_123"}}\ndone\n',
+        )
+        self.which.return_value = self.node_bin + "/node"
+        result = self.send()
+        self.assertEqual(result["message_id"], "om_noisy_123")
+
+        self.which.return_value = None
+        self.run.reset_mock()
+        with mock.patch.object(service, "resolve_delivery_target", return_value={"kind": "group", "chat_id": "oc_fixture", "cli_target": "chat:oc_fixture"}), \
+             mock.patch.object(service, "delivery_request_identity", return_value=("agent:main:feishu:group:oc_fixture", "om_req_1")), \
+             mock.patch.object(service, "pick_cloud_recording_for_share", return_value={
+                 "ok": True, "view_address": "https://meeting.tencent.com/crm/abc123",
+                 "manual_card_text": "回顾: 测试\n日期: 2026-12-24 10:00:00\n回顾文件：https://meeting.tencent.com/crm/abc123",
+             }):
+            with self.assertRaisesRegex(RuntimeError, "recording_cli_node_unavailable"):
+                service.deliver_recording_link({"meeting_id": "991001", "target_chat_id": "oc_fixture"})
+        self.run.assert_not_called()
+
+
+class OptimizationAndRetryTests(unittest.TestCase):
+    def test_owner_context_uses_pure_guard_without_reload(self):
+        with mock.patch.object(service.admission_guard, "guard") as guard_fn:
+            self.assertEqual(service.owner_context(), "fixed-owner-only")
+            guard_fn.assert_called_once()
+
+    def test_pick_crm_stops_early_and_reuses_record_states(self):
+        calls = []
+        def fake_mcp(name, args):
+            calls.append(name)
+            if name == "get_meeting":
+                return {"meeting_info_list": [{"subject": "周会", "start_time": "2026-12-24T10:00:00+08:00",
+                                               "records": [{"meeting_record_id": "101", "state": "已完成"}]}]}
+            if name == "search_records":
+                return {"records": [
+                    {"meeting_record_id": "101", "file_type": "video", "record_start_time": "2026-12-24T10:00:00+08:00"},
+                    {"meeting_record_id": "102", "file_type": "video", "record_start_time": "2026-12-24T10:10:00+08:00"},
+                ]}
+            if name == "record_access":
+                return {"record_files": [{"view_address": "https://meeting.tencent.com/crm/Abc123"}]}
+            raise AssertionError(name)
+
+        with mock.patch.object(service, "is_feishu_assistant_created", return_value=True), \
+             mock.patch.object(service, "permitted", return_value={"mark": "company"}), \
+             mock.patch.object(service, "mcp_call", side_effect=fake_mcp):
+            res = service.recording_share_ready("991001")
+        self.assertTrue(res["ok"])
+        self.assertEqual(calls, ["get_meeting", "search_records", "record_access"])
+
+    def test_retry_uses_history_fallback_and_preserves_not_ready(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            cfg = base / "automation.json"
+            cfg.write_text(json.dumps({"enabled": True, "send_enabled": True, "mode": "live", "target_chat_id": "oc_fixture"}))
+            state_path = base / "poller-state/post-meeting-poller-state.json"
+            state_path.parent.mkdir()
+            state_path.write_text(json.dumps({"version": 1, "candidates": {"991001": {"status": "b_gave_up", "scheduled_start": "2026-12-24T10:00:00+08:00"}}}))
+
+            def fake_mcp(name, args):
+                if name == "get_meeting":
+                    return {"meeting_info_list": [{"meeting_id": "991001"}]}
+                if name == "get_user_ended_meetings":
+                    return {"meeting_info_list": [{"meeting_id": "991001", "start_time": "2026-12-24T10:00:00+08:00"}]}
+                raise AssertionError(name)
+
+            api = SimpleNamespace(
+                BASE=base, AI_GROUP_CHAT_ID="oc_fixture", OPENCLAW_AUTOMATION_CONFIG=cfg,
+                resolve_delivery_target=lambda _: {"kind": "group", "chat_id": "oc_fixture"},
+                permitted=lambda _: {"mark": "company"},
+                load_feishu_created_provenance=lambda: {"meetings": {"991001": {"mark": "company", "created_from_chat_id": "oc_fixture", "start_time": "2026-12-24T10:00:00+08:00"}}},
+                load_auto_send_ledger=lambda *args: (None, "key", base / "ledger.json"),
+                _atomic_json_write=service._atomic_json_write,
+                mcp_call=fake_mcp,
+                poller_deliver_component=mock.Mock(side_effect=ValueError("No complete readable live source text for requested material")),
+            )
+            res = meeting_delivery.retry(api, {"meeting_id": "991001", "kind": "transcript"})
+            self.assertEqual(res["components"]["transcript"]["status"], "not_ready")
+            saved = json.loads(state_path.read_text())["candidates"]["991001"]
+            self.assertTrue(saved["a_ended_confirmed"])
+            self.assertEqual(saved["b_components"]["transcript"]["last_error"], "ValueError:transcript_not_generated")

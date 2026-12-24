@@ -15,7 +15,12 @@ SUFFIX="${1:-}"
 cp -p "$OPENCLAW_CONFIG" "$OPENCLAW_CONFIG.pre-rollback-$(date +%Y%m%d%H%M%S)"
 cp -p "$POLL_PLIST" "$POLL_PLIST.pre-rollback-$(date +%Y%m%d%H%M%S)"
 WAS_PAUSED=0
+mkdir -p "$(dirname "$PAUSE_FLAG")" "$(dirname "$PROMPT_TARGET")"
 if [[ -f "$PAUSE_FLAG" ]]; then WAS_PAUSED=1; else umask 077; : > "$PAUSE_FLAG"; fi
+cleanup() {
+  if [[ "$WAS_PAUSED" -eq 0 ]]; then rm -f "$PAUSE_FLAG"; fi
+}
+trap cleanup EXIT
 cp -p "$OPENCLAW_CONFIG.pre-tma-$SUFFIX" "$OPENCLAW_CONFIG"
 cp -p "$POLL_PLIST.pre-tma-$SUFFIX" "$POLL_PLIST"
 cp -p "$PROMPT_TARGET.pre-tma-$SUFFIX" "$PROMPT_TARGET"

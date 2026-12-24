@@ -460,6 +460,23 @@ def register_late_material(mid, cand, prov, reg, cfg):
         }
 
 
+def late_material_due(state, cfg, now):
+    if not late_runtime_allowed(cfg):
+        return False
+    for cand in state.get("candidates", {}).values():
+        job = cand.get("late_material_retry")
+        if not isinstance(job, dict):
+            continue
+        anchor = parse_dt(cand.get("b_anchor_at"))
+        next_at = parse_dt(job.get("next_at"))
+        _, cutoff = late_schedule(cand, cfg)
+        if (cand.get("status") != "b_gave_up" or not anchor or not next_at
+                or now < anchor or (now - anchor).total_seconds() >= cutoff
+                or now >= next_at):
+            return True
+    return False
+
+
 def poll_late_material(state, prov, registry, cfg):
     """One due meeting per regular cycle, under the existing poller lock."""
     if not late_runtime_allowed(cfg):
@@ -503,11 +520,13 @@ def poll_late_material(state, prov, registry, cfg):
     job.update(last_slot=slot, next_at=iso(anchor + datetime.timedelta(seconds=future)) if future else None)
     atomic_state_write(state)
     waiting = []
-    for kind in job.get("pending") or []:
-        if kind not in LATE_MATERIAL_REASONS:
-            continue
+    pending_list = [k for k in (job.get("pending") or []) if k in LATE_MATERIAL_REASONS]
+    for idx, kind in enumerate(pending_list):
         if (not late_runtime_allowed(cfg)
                 or (now_sh() - anchor).total_seconds() >= cutoff):
+            if late_runtime_allowed(cfg) is False:
+                waiting.extend(k for k in pending_list[idx:]
+                               if late_source_pending(k, parts.get(k) or {}))
             break
         component = parts.get(kind) or {}
         if not late_source_pending(kind, component):
@@ -515,8 +534,8 @@ def poll_late_material(state, prov, registry, cfg):
         try:
             attempt_b_component(mid, kind, cfg, state, cand, component, slot, dry=False, late=True)
         except e.PollerQuotaError:
-            waiting.extend(k for k in job["pending"]
-                           if k in LATE_MATERIAL_REASONS and late_source_pending(k, parts.get(k) or {}))
+            waiting.extend(k for k in pending_list[idx:]
+                           if late_source_pending(k, parts.get(k) or {}))
             break
         if late_source_pending(kind, component):
             waiting.append(kind)
@@ -849,7 +868,7 @@ def run_once(force_meeting_id=None, force_send=False):
         last = state.get('last_cycle') or {}
         previous = parse_dt(last.get('at'))
         if (not force_meeting_id and not force_send and not a_due and not ended
-                and not any(c.get('late_material_retry') for c in state['candidates'].values())
+                and not late_material_due(state, cfg, now_sh())
                 and previous and 0 <= (now_sh() - previous).total_seconds() < 3600
                 and last.get('gate') == gate and before == state['candidates'] and not last.get('results')
                 and last.get('blockers_no_start') == blockers_no_start[:50]):

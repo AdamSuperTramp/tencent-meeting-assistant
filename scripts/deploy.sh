@@ -12,7 +12,12 @@ cp -p "$OPENCLAW_CONFIG" "$OPENCLAW_CONFIG.pre-tma-$NOW"
 if [[ -f "$POLL_PLIST" ]]; then cp -p "$POLL_PLIST" "$POLL_PLIST.pre-tma-$NOW"; fi
 if [[ -f "$PROMPT_TARGET" ]]; then cp -p "$PROMPT_TARGET" "$PROMPT_TARGET.pre-tma-$NOW"; fi
 WAS_PAUSED=0
+mkdir -p "$(dirname "$PAUSE_FLAG")" "$(dirname "$PROMPT_TARGET")"
 if [[ -f "$PAUSE_FLAG" ]]; then WAS_PAUSED=1; else umask 077; : > "$PAUSE_FLAG"; fi
+cleanup() {
+  if [[ "$WAS_PAUSED" -eq 0 ]]; then rm -f "$PAUSE_FLAG"; fi
+}
+trap cleanup EXIT
 python3 - "$ROOT" "$OPENCLAW_CONFIG" "$POLL_PLIST" <<'PY'
 import json, os, pathlib, plistlib, sys, tempfile
 root=pathlib.Path(sys.argv[1]); cfg_path=pathlib.Path(sys.argv[2]); plist_path=pathlib.Path(sys.argv[3])

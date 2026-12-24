@@ -109,6 +109,14 @@ class BrainDeliveryContract(unittest.TestCase):
         self.assertEqual(job['status'], 'accepted')
         self.assertEqual(job['attachment_id'], 'att_fixture_2')
 
+    def test_post_treats_5xx_as_rejected_retryable(self):
+        fake_resp = mock.Mock(status=503)
+        fake_conn = mock.Mock()
+        fake_conn.getresponse.return_value = fake_resp
+        with mock.patch.object(brain.http.client, 'HTTPSConnection', return_value=fake_conn):
+            with self.assertRaisesRegex(brain.Rejected, 'HTTP_503'):
+                brain.post('/mcp/upload', b'body', 'application/json', 'token-fixture')
+
 
 if __name__ == '__main__':
     unittest.main()
