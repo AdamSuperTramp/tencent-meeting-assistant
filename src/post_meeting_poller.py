@@ -260,15 +260,14 @@ def schedule_a_retry(cand, cfg, *, failed=False):
     if end and start and cfg.get('adaptive_polling_enabled') is True:
         until_end = (end - now).total_seconds()
         if now >= a_deadline_at(start, cfg):
-            delay = 900
+            delay = 1200
         elif until_end > 1200:
-            if now >= start + datetime.timedelta(minutes=20):
-                delay = min(delay, 300)
+            # 结束前 20 分钟之外维持默认 10 分钟，临近窗口才提前唤醒，控制腾讯配额消耗。
             delay = min(delay, max(60, int(until_end - 1200)))
         elif until_end >= -600:
-            delay = min(delay, 120)
-        else:
             delay = min(delay, 300)
+        else:
+            delay = min(delay, 600)
         if failed:
             n = cand.get('a_failures', 0)
             delay = (60, 120, 300, 600)[min(n, 3)]
@@ -596,10 +595,13 @@ def attempt_b_component(mid, kind, cfg, state, cand, comp, slot, *, dry, late=Fa
             e.poller_deliver_component(mid, kind, cfg['target_chat_id'], comp,
                                        dry_run=dry, checkpoint=checkpoint)
     except e.PollerQuotaError:
+        now_iso = iso()
+        comp['last_quota_at'] = now_iso
+        comp['quota_backoff_count'] = int(comp.get('quota_backoff_count') or 0) + 1
         if late or late_source_pending(kind, comp):
-            comp['last_checked_at'] = iso()  # preserve prior proven source-unready reason
+            comp['last_checked_at'] = now_iso  # preserve prior proven source-unready reason
         else:
-            comp.update(status='quota_backoff', last_error='quota500246', last_checked_at=iso())
+            comp.update(status='quota_backoff', last_error='quota500246', last_checked_at=now_iso)
         state['b_quota_retry_at'] = iso(now_sh() + datetime.timedelta(seconds=300))
         log('b_quota_backoff', meeting_id=mid, kind=kind, retry_at=state['b_quota_retry_at'])
         atomic_state_write(state)

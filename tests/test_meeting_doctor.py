@@ -78,6 +78,22 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(result["first_blocked_stage"], "feishu")
         self.assertEqual(result["next_due"], {"stage": "feishu", "at": "2026-12-18T22:22:00+08:00"})
 
+    def test_quota_backoff_metadata_surfaces_without_changing_status(self):
+        self.write(self.state, {"candidates": {MID: {
+            "status": "b_gave_up", "a_ended_confirmed": True,
+            "b_components": {"transcript": {
+                "status": "not_ready",
+                "last_error": "SECRET_PAYLOAD",
+                "quota_backoff_count": 3,
+                "last_quota_at": "2026-12-26T18:27:42+08:00",
+            }},
+        }}})
+        result = self.doctor()
+        transcript = result["feishu"]["transcript"]
+        self.assertEqual(transcript["status"], "not_ready")
+        self.assertEqual(transcript["quota_backoff_count"], 3)
+        self.assertEqual(transcript["last_quota_at"], "2026-12-26T18:27:42+08:00")
+
     def test_missing_corrupt_and_mismatched_occurrences_do_not_guess(self):
         self.assertEqual(self.doctor()["first_blocked_stage"], "poller_state_unavailable")
         self.state.parent.mkdir()

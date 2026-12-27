@@ -340,7 +340,7 @@ def archive_source_text(mid,kind,entry):
  header='# '+row['title']+' — '+('纪要' if kind=='minutes' else '逐字稿')+'\n\n会议ID：'+mid+'\n\n会议日期（北京时间）：'+row['date_beijing']+'\n\n来源：已归档腾讯会议录制文本；非新会议、非重新生成纪要。\n\n'
  return header+'\n\n'.join(pieces),sources
 
-def live_source_text(mid,kind,entry):
+def _live_source_text_and_rows(mid,kind,entry):
  LIVE_CACHE.mkdir(parents=True,exist_ok=True,mode=0o700)
  rows=live_search_records(mid)
  # Refresh ids if registry empty/stale but live has readable files.
@@ -371,7 +371,11 @@ def live_source_text(mid,kind,entry):
   sources.append({'record_file_id':str(fid),'source_sha256':digest(p),'source_origin':'live-mcp'})
  if not pieces:raise ValueError('No complete readable live source text for requested material')
  header='# '+subject+' — '+('纪要' if kind=='minutes' else '逐字稿')+'\n\n会议ID：'+mid+'\n\n会议日期（北京时间）：'+start+'\n\n来源：腾讯会议 live MCP 录制文本；按需拉取，非本地归档快照。\n\n'
- return header+'\n\n'.join(pieces),sources
+ return header+'\n\n'.join(pieces),sources,rows
+
+def live_source_text(mid,kind,entry):
+ text,sources,_=_live_source_text_and_rows(mid,kind,entry)
+ return text,sources
 
 def source_text(mid,kind):
  entry=permitted(mid)
@@ -393,7 +397,7 @@ def safe_filename(name):
  if not name or len(name.encode('utf-8'))>240:raise ValueError('Unsafe/oversize API filename')
  return name
 
-def native_name(mid,kind,sources):
+def native_name(mid,kind,sources,live_rows=None):
  # Prefer archived API metadata; fall back to live search_records. Never use export clock alone.
  # Owner naming (forward-only, t145): transcript …-逐字稿文本.md ; minutes …-纪要文本.md
  permitted(mid)
@@ -404,9 +408,9 @@ def native_name(mid,kind,sources):
   raw=load(raw_path).get(mid,[])
  rows=[x for x in raw if x.get('source')=='search_records' and str(x.get('record_file_id')) in fids]
  if not rows:
-  live_rows=live_search_records(mid)
+  fetched=live_rows if isinstance(live_rows,list) else live_search_records(mid)
   rows=[]
-  for x in live_rows:
+  for x in fetched:
    if str(x.get('record_file_id')) in fids:
     y=dict(x);y['source']='search_records';rows.append(y)
  names=set(); evidence=[]
@@ -452,10 +456,16 @@ def prepare(args):
  os.umask(0o077);OUT.mkdir(parents=True,exist_ok=True,mode=0o700)
  manifests=BASE/'exports';manifests.mkdir(exist_ok=True,mode=0o700);results=[]
  for k in ['minutes','transcript'] if kind=='both' else [kind]:
-  text,sources=source_text(mid,k)
+  entry=permitted(mid)
+  archived=archive_source_text(mid,k,entry)
+  live_rows=None
+  if archived:
+   text,sources=archived
+  else:
+   text,sources,live_rows=_live_source_text_and_rows(mid,k,entry)
   f=fmt
   eid=hashlib.sha256((mid+k+f+text).encode()).hexdigest()[:24]
-  name,naming=native_name(mid,k,sources)
+  name,naming=native_name(mid,k,sources,live_rows=live_rows)
   folder=OUT/eid
   if folder.is_symlink():raise PermissionError('Symlink folder forbidden')
   folder.mkdir(exist_ok=True,mode=0o700);p=folder/name

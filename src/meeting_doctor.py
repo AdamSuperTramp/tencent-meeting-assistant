@@ -82,8 +82,13 @@ def feishu_status(data_dir, mid, kind, target, component, tracking, end_confirme
         status = "not_ready"
     else:
         status = "not_checked" if end_confirmed else "unknown"
-    return {"status": status, "ledger": "identity_mismatch" if conflict else source,
-            "verified_at": date_text(component.get("sent_verified_at")) if status == "verified" else None}
+    out = {"status": status, "ledger": "identity_mismatch" if conflict else source,
+           "verified_at": date_text(component.get("sent_verified_at")) if status == "verified" else None}
+    quota_count = component.get("quota_backoff_count")
+    if isinstance(quota_count, int) and quota_count > 0:
+        out["quota_backoff_count"] = quota_count
+        out["last_quota_at"] = date_text(component.get("last_quota_at"))
+    return out
 
 
 def diagnose(mid, scheduled_start, data_dir, config_path):

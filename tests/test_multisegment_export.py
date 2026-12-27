@@ -66,6 +66,35 @@ class MultiSegmentNamingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'timezone'):
             self.name()
 
+    def test_prepare_reuses_live_search_records_rows(self):
+        row = {
+            'record_file_id': '800001',
+            'subject': '合成单次调用会议',
+            'meeting_start_time': '2026-01-02T21:00:00+08:00',
+        }
+        payload = {
+            'minutes': {'paragraphs': [{
+                'start_time': 0,
+                'speaker': {'user_name': '测试'},
+                'sentences': [{'words': [{'text': '合成内容'}]}],
+            }]},
+            'more': False,
+        }
+        temp_base = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_base.cleanup)
+        base = Path(temp_base.name)
+        (base / 'registry.json').write_text('{"version": 1, "meetings": {}}')
+        with mock.patch.object(service, 'BASE', base), \
+             mock.patch.object(service, 'OUT', base / 'out'), \
+             mock.patch.object(service, 'LIVE_CACHE', base / 'live-cache'), \
+             mock.patch.object(service, 'permitted', return_value={'mark': 'company', 'record_file_ids': ['800001']}), \
+             mock.patch.object(service, 'archive_source_text', return_value=None), \
+             mock.patch.object(service, 'live_search_records', return_value=[row]) as search, \
+             mock.patch.object(service, 'mcp_call', return_value=payload):
+            out = service.prepare({'meeting_id': '900001', 'kind': 'transcript', 'format': 'md'})
+        self.assertEqual(search.call_count, 1)
+        self.assertEqual(out['exports'][0]['file_name'], '20260102210000-合成单次调用会议-逐字稿文本.md')
+
 
 if __name__ == '__main__':
     unittest.main()

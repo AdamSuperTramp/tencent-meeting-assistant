@@ -68,12 +68,12 @@ class AdaptiveTests(unittest.TestCase):
         self.detail['status'] = '进行中'
         self.tick(9)
         self.assertFalse(self.calls)
-        for minute, follow in [(10, 20), (20, 25), (40, 42), (60, 62), (71, 76), (270, 285)]:
+        for minute, follow in [(10, 20), (20, 30), (35, 40), (40, 45), (60, 65), (71, 81), (270, 290)]:
             self.tick(minute)
             self.assertEqual(self.candidate()['next_a_check_at'], p.iso(at(follow)))
         self.tick(481)
         self.assertEqual(self.candidate()['status'], 'a_gave_up')
-        self.assertEqual(self.calls, ['get_meeting'] * 6)
+        self.assertEqual(self.calls, ['get_meeting'] * 7)
 
     def test_switch_off_and_other_origin_keep_original_window(self):
         self.cfg['adaptive_polling_enabled'] = False
@@ -102,7 +102,7 @@ class AdaptiveTests(unittest.TestCase):
         self.history['start_time'] = p.iso(at(-1440))
         self.tick(60)
         self.detail['status'] = '已取消'
-        self.tick(62)
+        self.tick(65)
         self.assertEqual(self.candidate()['status'], 'cancelled_skip')
         self.send.assert_not_called()
 
@@ -123,7 +123,7 @@ class AdaptiveTests(unittest.TestCase):
         self.detail['status'] = '进行中'
         self.tick(58)
         self.assertNotIn('a_failures', self.candidate())
-        self.assertEqual(self.candidate()['next_a_check_at'], p.iso(at(60)))
+        self.assertEqual(self.candidate()['next_a_check_at'], p.iso(at(63)))
 
     def test_idle_and_already_sent_are_quiet(self):
         self.tick(0)
@@ -238,7 +238,10 @@ class AdaptiveTests(unittest.TestCase):
         self.tick(60)
         self.send.side_effect = p.e.PollerQuotaError('fixture')
         self.tick(90.1)
-        self.assertEqual(self.candidate()['late_material_retry']['pending'], ['transcript'])
+        cand = self.candidate()
+        self.assertEqual(cand['late_material_retry']['pending'], ['transcript'])
+        self.assertEqual(cand['b_components']['transcript']['quota_backoff_count'], 1)
+        self.assertEqual(cand['b_components']['transcript']['last_quota_at'], p.iso(at(90.1)))
         self.assertEqual(p.load_state()['b_quota_retry_at'], p.iso(at(95.1)))
 
     def test_brain_excludes_untrusted_or_uncertain_and_skips_until_retry(self):
