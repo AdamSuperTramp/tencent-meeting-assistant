@@ -242,7 +242,7 @@ def watch_window(cand, start, prov, reg, cfg):
     if not end or end <= start:
         end = start + datetime.timedelta(hours=1)
     cand['adaptive_end'] = iso(end)
-    # 判断 A 固定：预约开始后 20 分钟首次检查，之后每 5 分钟一次，开始后 4 小时停止。
+    # 判断 A 固定：预约开始后 20 分钟首次检查，之后每 10 分钟一次，开始后 4 小时停止。
     arm = a_arm_at(start, cfg)
     deadline = start + datetime.timedelta(hours=4)
     return arm, deadline
@@ -254,7 +254,7 @@ def schedule_a_retry(cand, cfg, *, failed=False):
     end = parse_dt(cand.get('adaptive_end'))
     start = parse_dt(cand.get('scheduled_start'))
     if end and start and cfg.get('adaptive_polling_enabled') is True:
-        delay = 300
+        delay = 600
         if failed:
             n = cand.get('a_failures', 0)
             delay = (60, 120, 300, 600)[min(n, 3)]

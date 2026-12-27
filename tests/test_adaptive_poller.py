@@ -70,7 +70,7 @@ class AdaptiveTests(unittest.TestCase):
         self.assertFalse(self.calls)
         self.assertEqual(self.candidate()['a_arm_at'], p.iso(at(20)))
         self.assertEqual(self.candidate()['a_deadline_at'], p.iso(at(240)))
-        for minute, follow in [(20, 25), (25, 30), (60, 65), (120, 125), (235, 240)]:
+        for minute, follow in [(20, 30), (30, 40), (60, 70), (120, 130), (230, 240)]:
             self.tick(minute)
             self.assertEqual(self.candidate()['next_a_check_at'], p.iso(at(follow)))
         self.tick(241)
@@ -92,7 +92,7 @@ class AdaptiveTests(unittest.TestCase):
         self.tick(60)
         self.assertEqual(self.calls, ['get_meeting'])
         self.history['records'] = self.detail.pop('records')
-        self.tick(65)
+        self.tick(70)
         self.assertNotIn('a_ended_confirmed', self.candidate())
         self.send.assert_not_called()
         self.history['records'] = [{'state': '转码中'}]
@@ -104,7 +104,7 @@ class AdaptiveTests(unittest.TestCase):
         self.history['start_time'] = p.iso(at(-1440))
         self.tick(60)
         self.detail['status'] = '已取消'
-        self.tick(65)
+        self.tick(70)
         self.assertEqual(self.candidate()['status'], 'cancelled_skip')
         self.send.assert_not_called()
 
@@ -125,7 +125,7 @@ class AdaptiveTests(unittest.TestCase):
         self.detail['status'] = '进行中'
         self.tick(58)
         self.assertNotIn('a_failures', self.candidate())
-        self.assertEqual(self.candidate()['next_a_check_at'], p.iso(at(63)))
+        self.assertEqual(self.candidate()['next_a_check_at'], p.iso(at(68)))
 
     def test_idle_and_already_sent_are_quiet(self):
         self.tick(0)
