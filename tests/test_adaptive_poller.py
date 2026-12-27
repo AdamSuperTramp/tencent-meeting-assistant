@@ -66,14 +66,16 @@ class AdaptiveTests(unittest.TestCase):
 
     def test_adaptive_cadence_and_long_watch(self):
         self.detail['status'] = '进行中'
-        self.tick(9)
+        self.tick(19)
         self.assertFalse(self.calls)
-        for minute, follow in [(10, 20), (20, 30), (35, 40), (40, 45), (60, 65), (71, 81), (270, 290)]:
+        self.assertEqual(self.candidate()['a_arm_at'], p.iso(at(20)))
+        self.assertEqual(self.candidate()['a_deadline_at'], p.iso(at(240)))
+        for minute, follow in [(20, 25), (25, 30), (60, 65), (120, 125), (235, 240)]:
             self.tick(minute)
             self.assertEqual(self.candidate()['next_a_check_at'], p.iso(at(follow)))
-        self.tick(481)
+        self.tick(241)
         self.assertEqual(self.candidate()['status'], 'a_gave_up')
-        self.assertEqual(self.calls, ['get_meeting'] * 7)
+        self.assertEqual(self.calls, ['get_meeting'] * 5)
 
     def test_switch_off_and_other_origin_keep_original_window(self):
         self.cfg['adaptive_polling_enabled'] = False
@@ -267,11 +269,12 @@ class AdaptiveTests(unittest.TestCase):
         self.config.with_name('post-meeting-poller.PAUSED').touch()
         self.assertFalse(due())
 
-    def test_short_meeting_uses_advance_check(self):
+    def test_short_meeting_keeps_twenty_minute_arm_and_four_hour_deadline(self):
         self.origin['end_time'] = p.iso(at(10))
-        self.tick(4)
+        self.tick(19)
         self.assertFalse(self.calls)
-        self.assertEqual(self.candidate()['a_arm_at'], p.iso(at(5)))
+        self.assertEqual(self.candidate()['a_arm_at'], p.iso(at(20)))
+        self.assertEqual(self.candidate()['a_deadline_at'], p.iso(at(240)))
 
     def test_restart_does_not_replay_consumed_last_slot(self):
         self.send.side_effect = self.missing

@@ -242,13 +242,9 @@ def watch_window(cand, start, prov, reg, cfg):
     if not end or end <= start:
         end = start + datetime.timedelta(hours=1)
     cand['adaptive_end'] = iso(end)
-    # 仅用于选择轮询频率，不能作为已结束的证据。
-    arm = min(arm, start + datetime.timedelta(minutes=10),
-              max(start + datetime.timedelta(minutes=2), end - datetime.timedelta(minutes=5)))
-    # 延长已追踪的长会，不能因为启用新策略而补扫过期旧会。
-    seen = parse_dt(cand.get('first_seen_at'))
-    if seen and seen <= deadline:
-        deadline = max(deadline, start + datetime.timedelta(hours=8))
+    # 判断 A 固定：预约开始后 20 分钟首次检查，之后每 5 分钟一次，开始后 4 小时停止。
+    arm = a_arm_at(start, cfg)
+    deadline = start + datetime.timedelta(hours=4)
     return arm, deadline
 
 
@@ -258,16 +254,7 @@ def schedule_a_retry(cand, cfg, *, failed=False):
     end = parse_dt(cand.get('adaptive_end'))
     start = parse_dt(cand.get('scheduled_start'))
     if end and start and cfg.get('adaptive_polling_enabled') is True:
-        until_end = (end - now).total_seconds()
-        if now >= a_deadline_at(start, cfg):
-            delay = 1200
-        elif until_end > 1200:
-            # 结束前 20 分钟之外维持默认 10 分钟，临近窗口才提前唤醒，控制腾讯配额消耗。
-            delay = min(delay, max(60, int(until_end - 1200)))
-        elif until_end >= -600:
-            delay = min(delay, 300)
-        else:
-            delay = min(delay, 600)
+        delay = 300
         if failed:
             n = cand.get('a_failures', 0)
             delay = (60, 120, 300, 600)[min(n, 3)]
