@@ -230,19 +230,21 @@ def due_for_a_end_check(cand, cfg):
     return now_sh() >= nxt
 
 
+def adaptive_eligible(prov, reg, cfg):
+    return (cfg.get('adaptive_polling_enabled') is True and reg.get('mark') == 'company'
+            and prov.get('probe') is not True and cfg.get('target_chat_id') == DEFAULT_TARGET
+            and bool(cfg.get('target_chat_id')) and prov.get('created_from_chat_id') == cfg['target_chat_id']
+            and prov.get('mark') == 'company')
+
+
 def watch_window(cand, start, prov, reg, cfg):
     arm, deadline = a_arm_at(start, cfg), a_deadline_at(start, cfg)
     cand.pop('adaptive_end', None)
-    if (cfg.get('adaptive_polling_enabled') is not True or reg.get('mark') != 'company'
-            or prov.get('probe') is True or cfg.get('target_chat_id') != DEFAULT_TARGET
-            or not cfg.get('target_chat_id') or prov.get('created_from_chat_id') != cfg['target_chat_id']
-            or prov.get('mark') != 'company'):
+    if not adaptive_eligible(prov, reg, cfg):
+        cand.pop('adaptive_materials', None)
         return arm, deadline
-    end = parse_dt(prov.get('end_time') or reg.get('end_time'))
-    if not end or end <= start:
-        end = start + datetime.timedelta(hours=1)
-    cand['adaptive_end'] = iso(end)
     # 判断 A 固定：预约开始后 20 分钟首次检查，之后每 10 分钟一次，开始后 4 小时停止。
+    cand['adaptive_materials'] = True
     arm = a_arm_at(start, cfg)
     deadline = start + datetime.timedelta(hours=4)
     return arm, deadline
@@ -251,9 +253,8 @@ def watch_window(cand, start, prov, reg, cfg):
 def schedule_a_retry(cand, cfg, *, failed=False):
     delay = a_interval_seconds(cfg)
     now = now_sh()
-    end = parse_dt(cand.get('adaptive_end'))
     start = parse_dt(cand.get('scheduled_start'))
-    if end and start and cfg.get('adaptive_polling_enabled') is True:
+    if cand.get('adaptive_materials') and start and cfg.get('adaptive_polling_enabled') is True:
         delay = 600
         if failed:
             n = cand.get('a_failures', 0)
@@ -959,8 +960,10 @@ def run_once(force_meeting_id=None, force_send=False):
             c['ended_meta_end_time'] = meta.get('end_time')
             c['next_a_check_at'] = None
             init_b_window(c, confirmed)
-            if c.get('adaptive_end') and not force_meeting_id and not force_send:
+            if adaptive_eligible(prov.get(mid) or {}, registry.get(mid) or {}, cfg) and not force_meeting_id and not force_send:
                 c['adaptive_materials'] = True
+            elif force_meeting_id or force_send:
+                c.pop('adaptive_materials', None)
             c['status'] = 'ended_pending_materials'
             ended[mid] = dict(meta)
             ended[mid]['_a_confirmed_at'] = confirmed
