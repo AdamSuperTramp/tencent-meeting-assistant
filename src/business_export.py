@@ -361,6 +361,14 @@ def _live_source_text_and_rows(mid,kind,entry):
  for fid in entry['record_file_ids']:
   if not re.fullmatch(r'[0-9]+',str(fid)):continue
   data=mcp_call('record_content',{'action':action,'record_file_id':str(fid),'meeting_id':mid})
+  if kind=='transcript':
+   if not isinstance(data,dict) or 'raw_text' in data:
+    raise ValueError('Unexpected transcript response')
+   error=data.get('error_info') or data.get('error') or data.get('failure')
+   if error:
+    if isinstance(error,dict) and (str(error.get('error_code'))=='30003' or str(error.get('new_error_code'))=='108030003'):
+     raise ValueError('Tencent transcript generating')
+    raise ValueError('Tencent transcript API error')
   if not isinstance(data,dict):continue
   text=text_from_record_payload(kind,data)
   if not text:continue

@@ -20,6 +20,7 @@ sys.path.insert(0, str(CODE_DIR))
 
 import business_export as e  # noqa: E402
 import brain_delivery
+from meeting_delivery import delivery_error
 
 TZ = datetime.timezone(datetime.timedelta(hours=8))
 CONFIG_PATH = OPENCLAW_AUTOMATION_CONFIG
@@ -384,7 +385,7 @@ def load_registry_meetings():
 # Only known transient source conditions qualify. Permission, API ambiguity,
 # prior delivery, invalid metadata and operator overrides are never auto-reopened.
 LATE_MATERIAL_REASONS = {
-    "transcript": {"ValueError:transcript_not_generated"},
+    "transcript": {"ValueError:transcript_not_generated", "ValueError:transcript_generating"},
     "recording_link": {"no_cloud_recording", "recording_not_ready", "records_not_ready",
                        "share_target_not_ready"},
 }
@@ -595,19 +596,7 @@ def attempt_b_component(mid, kind, cfg, state, cand, comp, slot, *, dry, late=Fa
         atomic_state_write(state)
         raise
     except Exception as ex:
-        # Stable diagnostic vocabulary only, never raw SDK/header/token errors.
-        detail = str(ex).lower()
-        reason = next((label for needle, label in (
-            ('no complete readable', 'transcript_not_generated'),
-            ('metadata incomplete', 'source_metadata_incomplete'),
-            ('incomplete transcript', 'transcript_incomplete'),
-            ('readback', 'delivery_readback_unverified'),
-            ('blind resend', 'delivery_outcome_uncertain'),
-            ('timed out', 'delivery_timeout'),
-            ('hash mismatch', 'prepared_source_changed'),
-            ('filename', 'native_filename_unavailable'),
-        ) if needle in detail), 'operation_failed')
-        comp['last_error'] = type(ex).__name__ + ':' + reason
+        comp['last_error'] = delivery_error(ex)
         old, _, _ = e.load_auto_send_ledger(mid, kind, cfg['target_chat_id'])
         comp['status'] = 'uncertain' if old else 'delivery_failed' if comp.get('ready_at') else 'not_ready'
     comp['last_checked_at'] = iso()

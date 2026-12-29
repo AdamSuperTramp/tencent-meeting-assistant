@@ -121,5 +121,33 @@ class OwnerResponseEnvelopeTests(unittest.TestCase):
                 update.assert_not_called()
 
 
+class TranscriptStatusTests(unittest.TestCase):
+    def test_live_status_and_retry_only_for_generation(self):
+        import meeting_delivery
+        mid = '900001'
+        rows = [{'subject': '合成会议', 'meeting_start_time': '2026-01-01T12:00:00+08:00'}]
+        for payload, reason, label, retry in (
+            ({'error_info': {'error_code': 30003}}, 'generating', '正在生成', True),
+            ({'error_info': {'new_error_code': '108030003'}}, 'generating', '正在生成', True),
+            ({'error_info': {'error_code': 403, 'message': '合成错误'}}, 'api_error', '接口返回错误', False),
+            ({'raw_text': '合成异常'}, 'invalid_response', '格式异常', False),
+        ):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as folder, \
+                 mock.patch.object(export, 'LIVE_CACHE', Path(folder)), \
+                 mock.patch.object(export, 'live_search_records', return_value=rows), \
+                 mock.patch.object(export, 'mcp_call', return_value=payload):
+                with self.assertRaises(ValueError) as raised:
+                    export.live_source_text(mid, 'transcript', {'record_file_ids': ['800001']})
+                error = meeting_delivery.delivery_error(raised.exception)
+                self.assertEqual(error, 'ValueError:transcript_' + reason)
+                comp = {'status': 'not_ready', 'last_error': error}
+                self.assertEqual(poller.late_source_pending('transcript', comp), retry)
+                state = {'candidates': {mid: {'b_components': {'transcript': comp}}}}
+                service = mock.Mock()
+                service.load_auto_send_ledger.return_value = (None, None, None)
+                result = meeting_delivery.read_status(service, mid, 'oc_fixture', state)
+                self.assertIn(label, result['components']['transcript']['label'])
+
+
 if __name__ == '__main__':
     unittest.main()

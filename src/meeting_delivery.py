@@ -19,6 +19,32 @@ LABELS = {
 }
 
 
+TRANSCRIPT_LABELS = {
+    "ValueError:transcript_generating": "腾讯会议正在生成逐字稿",
+    "ValueError:transcript_api_error": "腾讯逐字稿接口返回错误",
+    "ValueError:transcript_invalid_response": "腾讯逐字稿响应格式异常",
+}
+
+
+def delivery_error(ex):
+    """仅保存固定诊断信息，避免记录接口原文。"""
+    detail = str(ex).lower()
+    reason = next((label for needle, label in (
+        ("tencent transcript generating", "transcript_generating"),
+        ("tencent transcript api error", "transcript_api_error"),
+        ("unexpected transcript response", "transcript_invalid_response"),
+        ("no complete readable", "transcript_not_generated"),
+        ("metadata incomplete", "source_metadata_incomplete"),
+        ("incomplete transcript", "transcript_incomplete"),
+        ("readback", "delivery_readback_unverified"),
+        ("blind resend", "delivery_outcome_uncertain"),
+        ("timed out", "delivery_timeout"),
+        ("hash mismatch", "prepared_source_changed"),
+        ("filename", "native_filename_unavailable"),
+    ) if needle in detail), "operation_failed")
+    return type(ex).__name__ + ":" + reason
+
+
 def authorize(service, args):
     if not set(args).issubset({"meeting_id", "kind", "target_chat_id"}):
         raise ValueError("参数不支持")
@@ -45,9 +71,12 @@ def read_status(service, mid, target, state):
             status = "uncertain"
         if status == "pending" and cand.get("status") in ("auto_sent", "b_gave_up"):
             status = "unknown_legacy"
+        label = LABELS.get(status, "历史记录不完整，需补查核对")
+        if kind == "transcript" and status == "not_ready":
+            label = TRANSCRIPT_LABELS.get(comp.get("last_error"), label)
         components[kind] = {
             "status": status,
-            "label": LABELS.get(status, "历史记录不完整，需补查核对"),
+            "label": label,
             "verified_at": comp.get("sent_verified_at"),
         }
     brain = cand.get("brain_delivery")
@@ -134,18 +163,7 @@ def retry(service, args):
                     comp.update(status="quota_backoff", last_error="quota500246")
             except Exception as ex:
                 ledger, _, _ = service.load_auto_send_ledger(mid, item, target)
-                detail = str(ex).lower()
-                reason = next((label for needle, label in (
-                    ("no complete readable", "transcript_not_generated"),
-                    ("metadata incomplete", "source_metadata_incomplete"),
-                    ("incomplete transcript", "transcript_incomplete"),
-                    ("readback", "delivery_readback_unverified"),
-                    ("blind resend", "delivery_outcome_uncertain"),
-                    ("timed out", "delivery_timeout"),
-                    ("hash mismatch", "prepared_source_changed"),
-                    ("filename", "native_filename_unavailable"),
-                ) if needle in detail), "operation_failed")
-                comp["last_error"] = type(ex).__name__ + ":" + reason
+                comp["last_error"] = delivery_error(ex)
                 comp["status"] = "uncertain" if ledger else "delivery_failed" if comp.get("ready_at") else "not_ready"
             checkpoint()
         if all(cand.get("b_components", {}).get(item, {}).get("status") == "verified" for item in KINDS):
